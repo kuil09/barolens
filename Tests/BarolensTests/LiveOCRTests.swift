@@ -134,3 +134,29 @@ import Testing
     #expect(!RegionalTranslationPipeline.accepts(english, in: pipeline))
     #expect(body.bounds.intersection(english.bounds).isNull)
 }
+
+@Test @MainActor func visionKeepsJapaneseTextStartingWithMultiwordEnglishName() async throws {
+    let context = try #require(CGContext(data: nil, width: 1800, height: 320, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let font = try #require(NSFont(name: "HiraginoSans-W3", size: 36))
+    context.setFillColor(NSColor.white.cgColor)
+    context.fill(CGRect(x: 0, y: 0, width: 1800, height: 320))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    let rows = ["・ Google DeepMindのエンジニアが研究所で新しい技術を開発しています。",
+                "Please save your changes before closing this window."]
+    for (index, text) in rows.enumerated() {
+        (text as NSString).draw(at: CGPoint(x: 30, y: 240 - index * 100),
+            withAttributes: [.font: index == 0 ? font : NSFont.systemFont(ofSize: 36), .foregroundColor: NSColor.black])
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let langs: [BarolensLanguage] = [.japanese, .english, .korean]
+    let blocks = try await OCRService().recognize(#require(context.makeImage()), source: .japanese, languages: langs)
+    let route = RegionalTranslationPipeline.Context(source: .japanese, target: .korean, languages: langs)
+    let body = try #require(blocks.first { $0.translationText.contains("Google DeepMind") && $0.text.contains("エンジニア") },
+                            "OCR: \(blocks.map(\.text))")
+    #expect(RegionalTranslationPipeline.accepts(body, in: route))
+    let english = try #require(blocks.first { $0.text.contains("before closing") })
+    #expect(!RegionalTranslationPipeline.accepts(english, in: route))
+    #expect(body.bounds.intersection(english.bounds).isNull)
+}
