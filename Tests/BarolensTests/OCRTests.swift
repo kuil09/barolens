@@ -257,3 +257,35 @@ private func line(_ text: String, x: CGFloat = 0.1, y: CGFloat = 0.8,
     }.isEmpty)
     #expect(OCRService.locatedLanguageRuns(runs, in: text, confidence: 0.9, languages: allowed) { _ in boxes[0] }.isEmpty)
 }
+
+@Test @MainActor func leadingMultiwordNamesStayWithGrammaticallyConnectedProse() throws {
+    let chinese = try #require(BarolensLanguage(rawValue: "zh-CN"))
+    let examples: [(String, BarolensLanguage)] = [
+        ("・ Google DeepMindのエンジニアが「悪いけど、研究所で働くようになった」と話した。", .japanese),
+        ("• Google DeepMind のエンジニアが研究所で新しい技術を開発しています。", .japanese),
+        ("Google DeepMind의 엔지니어가 연구소에서 새로운 기술을 공개했습니다.", .korean),
+        ("Google DeepMind的工程师在研究机构展示了最新技术。", chinese),
+    ]
+    let lang: [BarolensLanguage] = [.japanese, .korean, .english, chinese]
+    for (s, source) in examples {
+        let input = line(s, width: 0.85, language: nil)
+        let selected = try #require(OCRService.classifyParagraphs([input], source: source, languages: lang).first)
+        #expect(selected.language == source, Comment(rawValue: s))
+        #expect(selected.translationText == s)
+        #expect(selected.bounds == input.bounds)
+        #expect(OCRService.languageRuns(in: s).isEmpty)
+    }
+    let first = "・ Google DeepMindのエンジニアが「悪いけど、研究所で働くようになっ"
+    let second = "てから分かった」と話した。"
+    let rows = [line(first, width: 0.85, language: nil), line(second, y: 0.765, width: 0.31, language: nil)]
+    let wrapped = OCRService.classifyParagraphs(rows, source: .japanese, languages: lang)
+    #expect(wrapped.count == 1)
+    #expect(wrapped.first?.language == .japanese)
+    #expect(wrapped.first?.translationText == first + second)
+
+    let english = "Please save all your changes before closing this window."
+    let sameLine = english + " " + examples[0].0
+    #expect(OCRService.languageRuns(in: sameLine).map(\.language) == [.english, .japanese])
+    #expect(OCRService.detectLanguage("Open Settings | 研究所で新しい技術を開発しています。", source: .japanese) == nil)
+    #expect(OCRService.detectLanguage("Open Settings 研究所で新しい技術を開発しています。", source: .japanese) == nil)
+}
