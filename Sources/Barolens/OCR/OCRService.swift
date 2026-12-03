@@ -24,21 +24,13 @@ actor OCRService {
             guard let candidate = observation.topCandidates(1).first,
                   !candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
             let text = candidate.string
-            let runs = Self.inlineCJKProse(text) == nil && Self.japaneseEvidence(text) == text
-                ? Self.languageRuns(in: text) : []
+            let runs = Self.languageRuns(in: text)
             if !runs.isEmpty {
-                let spans = runs.compactMap { run -> TextBlock? in
-                    guard let rectangle = try? candidate.boundingBox(for: run.range) else { return nil }
-                    let bounds = rectangle.boundingBox
-                    guard !bounds.isNull, !bounds.isInfinite, bounds.width > 0, bounds.height > 0 else { return nil }
-                    let language = if let languages { BarolensLanguage.match(run.language.rawValue, in: languages) }
-                        else { Optional(run.language) }
-                    return TextBlock(text: String(text[run.range]), bounds: bounds,
-                                     language: language, confidence: candidate.confidence)
+                // If Vision cannot locate a confirmed language run, leave the observation
+                // visible as original text. Never repaint it using the full mixed-line box.
+                return Self.locatedLanguageRuns(runs, in: text, confidence: candidate.confidence, languages: languages) {
+                    (try? candidate.boundingBox(for: $0))?.boundingBox
                 }
-                // Never approximate a piece by the full line bounds: the overlay
-                // would paint over the neighboring language instead of that piece.
-                if spans.count == runs.count { return spans }
             }
             return [TextBlock(text: text, bounds: observation.boundingBox,
                               language: Self.detectLanguage(text, languages: languages), confidence: candidate.confidence)]
@@ -51,6 +43,22 @@ actor OCRService {
     struct LanguageRun {
         let range: Range<String.Index>
         let language: BarolensLanguage
+    }
+
+    nonisolated static func locatedLanguageRuns(_ runs: [LanguageRun], in text: String,
+                                                confidence: Float, languages: [BarolensLanguage]?,
+                                                bounds: (Range<String.Index>) -> CGRect?) -> [TextBlock] {
+        var blocks: [TextBlock] = []
+        for run in runs {
+            guard let box = bounds(run.range), !box.isNull, !box.isInfinite, box.width > 0, box.height > 0,
+                  !blocks.contains(where: {
+                      let overlap = $0.bounds.intersection(box)
+                      return !overlap.isNull && overlap.width > 0.002 && overlap.height > 0.002
+                  }) else { return [] }
+            let language = languages.map { BarolensLanguage.match(run.language.rawValue, in: $0) } ?? run.language
+            blocks.append(TextBlock(text: String(text[run.range]), bounds: box, language: language, confidence: confidence))
+        }
+        return blocks
     }
 
     /// Vision may report one observation for adjacent labels or sentences on the same
@@ -86,6 +94,16 @@ actor OCRService {
                 return runs
             }
         }
+
+        // Sentence boundaries matter even for languages that share an alphabet.
+        // Never split merely because a name changed scripts.
+        let sentences = sentenceRanges(in: text).compactMap { trimmedRange($0, in: text) }
+        if sentences.count > 1 {
+            let runs = identified(sentences)
+            if runs.count == sentences.count { return runs }
+        }
+        let evidence = japaneseEvidence(text)
+        guard evidence == text, mixedProseEvidence(text) == nil else { return [] }
 
         var ranges: [Range<String.Index>] = []
         var start = text.startIndex
@@ -176,6 +194,79 @@ actor OCRService {
         return cleaned
     }
 
+    // A single visible sentence may contain a name, identifier or a dated event.
+    // This pattern proposes spans, not languages. It never changes the OCR payload.
+    private nonisolated static let inlineNameSpan = try! NSRegularExpression(pattern:
+        #"(?<![\p{Latin}\p{M}\d])\p{Lu}[\p{Latin}\p{M}\d]*(?:[-&+/][\p{Latin}\p{M}\d]+)*(?:[ \t]+(?:\p{Lu}[\p{Latin}\p{M}\d]*(?:[-&+/][\p{Latin}\p{M}\d]+)*|\d{1,4})){0,4}(?![\p{Latin}\p{M}\d])"#)
+
+    private nonisolated static let sentenceEnd = try! NSRegularExpression(pattern: #"[。！？!?；;]+|(?<=[\p{L}\d])\.(?=\s+\p{L}|$)"#)
+
+    private nonisolated static func sentenceRanges(in text: String) -> [Range<String.Index>] {
+        var start = text.startIndex
+        var ranges: [Range<String.Index>] = []
+        for match in sentenceEnd.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let boundary = Range(match.range, in: text), boundary.upperBound > start else { continue }
+            // Leading numbering is not a sentence: 1. Telegram ...
+            let before = text[start..<boundary.lowerBound]
+            if !before.isEmpty && before.allSatisfy({ $0.isNumber || $0.isWhitespace }) { continue }
+            if text[boundary] == ".", let token = before.split(whereSeparator: { !$0.isLetter }).last,
+               token.count == 1 && token.first?.isUppercase == true { continue } // M. Dupont, J. Smith
+            ranges.append(start..<boundary.upperBound)
+            start = boundary.upperBound
+        }
+        if start < text.endIndex { ranges.append(start..<text.endIndex) }
+        return ranges
+    }
+
+    private nonisolated static func cjkLetter(_ c: Unicode.Scalar) -> Bool {
+        isHan(c.value) || isKana(c.value) || isHangul(c.value)
+    }
+
+    private nonisolated static func mixedProseEvidence(_ text: String) -> String? {
+        let whole = NSRange(text.startIndex..., in: text)
+        guard text.unicodeScalars.contains(where: cjkLetter),
+              text.range(of: #"\p{Latin}"#, options: .regularExpression) != nil,
+              mixedLabelSeparators.firstMatch(in: text, range: whole) == nil else { return nil }
+        var evidence: [String] = []
+        var changed = false
+        for range in sentenceRanges(in: text) {
+            let clause = String(text[range])
+            let letters = clause.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+            if letters.isEmpty || letters.allSatisfy(cjkLetter) {
+                evidence.append(clause)
+                continue
+            }
+            // An independently foreign sentence vetoes whole-block masking.
+            guard letters.contains(where: cjkLetter) else { return nil }
+            if let legacy = inlineCJKProse(clause) {
+                evidence.append(legacy); changed = true
+                continue
+            }
+            let spanRange = NSRange(clause.startIndex..., in: clause)
+            let spans = inlineNameSpan.matches(in: clause, range: spanRange)
+            let isHeading = startsListItem(clause)
+            let minimum = isHeading ? 5 : 6
+            let native = letters.filter(cjkLetter).count
+            guard native >= minimum, !spans.isEmpty else { return nil }
+            for span in spans {
+                guard let hit = Range(span.range, in: clause) else { return nil }
+                let prefix = clause[..<hit.lowerBound], suffix = clause[hit.upperBound...]
+                let before = prefix.unicodeScalars.filter(cjkLetter).count
+                let after = suffix.unicodeScalars.filter(cjkLetter).count
+                let nameWords = clause[hit].split(whereSeparator: \.isWhitespace)
+                    .filter { $0.first?.isLetter == true }.count
+                if before > 0 && after > 0 { continue }
+                if before == 0 && after >= (isHeading ? 5 : 8) && (isHeading || nameWords == 1) { continue }
+                if after == 0 && before >= 8 && nameWords == 1 { continue }
+                return nil
+            }
+            let masked = inlineNameSpan.stringByReplacingMatches(in: clause, range: spanRange, withTemplate: " ")
+            guard masked.unicodeScalars.filter({ CharacterSet.letters.contains($0) }).allSatisfy(cjkLetter) else { return nil }
+            evidence.append(masked); changed = true
+        }
+        return changed ? evidence.joined(separator: " ") : nil
+    }
+
     private nonisolated static func japaneseEvidence(_ text: String) -> String {
         // These are changes to classifier input only, never to text sent for translation.
         let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
@@ -201,7 +292,8 @@ actor OCRService {
     /// Detect without constraining NL hypotheses, then match to the runtime translation catalog.
     nonisolated static func detectLanguage(_ text: String, source: BarolensLanguage? = nil, languages: [BarolensLanguage]? = nil) -> BarolensLanguage? {
         let evidence = japaneseEvidence(text)
-        let text = inlineCJKProse(evidence) ?? evidence
+        let mixed = mixedProseEvidence(evidence)
+        let text = mixed ?? evidence
         let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         guard !letters.isEmpty else { return nil }
         let recognizer = NLLanguageRecognizer()
@@ -236,6 +328,14 @@ actor OCRService {
            let detected = accepted(best.key.rawValue), compatible(letters, with: detected) != false {
             return detected
         }
+        // An explicit source can resolve a short numbered heading after its name
+        // has been structurally separated. Do not override strong contrary evidence.
+        if mixed != nil, startsListItem(evidence), let source,
+           letters.count >= 5, letters.allSatisfy({ isHan($0.value) }),
+           compatible(letters, with: source) == true,
+           !(best.map { $0.value >= 0.85 && BarolensLanguage(rawValue: $0.key.rawValue)?.languageCode != source.languageCode } ?? false),
+           let preferred = accepted(source.rawValue) { return preferred }
+
         guard let source, shortLabel, compatible(letters, with: source) == true,
               letters.count >= 2 || letters.allSatisfy({ isHan($0.value) }) ||
                 source.languageCode == "en" && ["a", "i"].contains(text.lowercased()),
