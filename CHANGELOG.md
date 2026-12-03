@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-beta.17 — build 27
+
+- Keep Japanese prose beginning with attached multiword names such as Google DeepMind, and distinguish leading bullets from separators between independent texts.
+- Keep independent foreign text out of the translation overlay. Leave the Apple OCR and translation engines unchanged.
+
 ## 0.1.0-beta.16 — build 26
 
 - Keep names, identifiers and dates in Chinese, Korean and Japanese sentences instead of dropping the surrounding text.
