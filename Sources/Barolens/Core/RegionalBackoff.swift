@@ -170,7 +170,13 @@ struct RegionalBackoff {
         return result
     }
     func unchanged(_ bounds: CGRect, since submitted: UInt64, epoch submittedEpoch: UInt64) -> Bool {
-        guard epoch == submittedEpoch, let range = pixelRange(in: bounds) else { return false }
+        guard epoch == submittedEpoch else { return false }
+        return pixelsUnchanged(bounds, since: submitted)
+    }
+    /// Epoch changes caused by broad activity retain individual pixel revisions.
+    /// This is for rebasing verified records at that transition; a hard reset still clears them.
+    func pixelsUnchanged(_ bounds: CGRect, since submitted: UInt64) -> Bool {
+        guard let range = pixelRange(in: bounds) else { return false }
         for y in range.y {
             for x in range.x where pixels[y * Self.width + x] > submitted { return false }
         }

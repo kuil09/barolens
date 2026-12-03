@@ -24,7 +24,8 @@ actor OCRService {
             guard let candidate = observation.topCandidates(1).first,
                   !candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
             let text = candidate.string
-            let runs = Self.inlineCJKProse(text) == nil ? Self.languageRuns(in: text) : []
+            let runs = Self.inlineCJKProse(text) == nil && Self.japaneseEvidence(text) == text
+                ? Self.languageRuns(in: text) : []
             if !runs.isEmpty {
                 let spans = runs.compactMap { run -> TextBlock? in
                     guard let rectangle = try? candidate.boundingBox(for: run.range) else { return nil }
@@ -44,7 +45,7 @@ actor OCRService {
         }
         // Establish layout context before language classification: a wrapped tail
         // such as "it." cannot reliably identify its language independently.
-        return Self.assignLanguages(to: Self.groupParagraphs(lines), source: source, languages: languages)
+        return Self.classifyParagraphs(lines, source: source, languages: languages)
     }
 
     struct LanguageRun {
@@ -175,9 +176,32 @@ actor OCRService {
         return cleaned
     }
 
+    private nonisolated static func japaneseEvidence(_ text: String) -> String {
+        // These are changes to classifier input only, never to text sent for translation.
+        let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        guard letters.filter({ isKana($0.value) || isHan($0.value) }).count >= 6,
+              letters.contains(where: { isKana($0.value) && $0.value != 0x30FC }),
+              !letters.contains(where: { isHangul($0.value) }) else { return text }
+        let withoutLaughter = text.replacingOccurrences(
+            of: #"(?<=[\p{Han}\p{Hiragana}\p{Katakana}])[ \t]*[wｗ]{1,8}(?=[\s\p{P}\p{S}]*$)"#,
+            with: "", options: .regularExpression)
+        // A bounded identifier governed by Japanese particles/runs may be inline prose.
+        // Standalone labels, web addresses and unrelated English text remain evidence.
+        return withoutLaughter.replacingOccurrences(
+            of: #"(?<=[はがをにでとへも])\h*[A-Z][A-Za-z0-9]{1,30}(?=\h*[をがにでとはへもか])"#,
+            with: " ", options: .regularExpression)
+    }
+
+    private nonisolated static func languageEvidence(for block: TextBlock) -> String {
+        let original = block.sourceLines.map(\.text)
+        let evidence = original.map(japaneseEvidence)
+        return original == evidence ? block.translationText : evidence.joined(separator: "\n")
+    }
+
     /// Detect without constraining NL hypotheses, then match to the runtime translation catalog.
     nonisolated static func detectLanguage(_ text: String, source: BarolensLanguage? = nil, languages: [BarolensLanguage]? = nil) -> BarolensLanguage? {
-        let text = inlineCJKProse(text) ?? text
+        let evidence = japaneseEvidence(text)
+        let text = inlineCJKProse(evidence) ?? evidence
         let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         guard !letters.isEmpty else { return nil }
         let recognizer = NLLanguageRecognizer()
@@ -185,7 +209,7 @@ actor OCRService {
         let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
         let best = hypotheses.max { $0.value < $1.value }
         let hasHangul = letters.contains { isHangul($0.value) }
-        let hasKana = letters.contains { isKana($0.value) }
+        let hasKana = letters.contains { isKana($0.value) && $0.value != 0x30FC }
         func accepted(_ identifier: String) -> BarolensLanguage? {
             if let languages { return BarolensLanguage.match(identifier, in: languages) }
             return BarolensLanguage(rawValue: identifier)
@@ -243,7 +267,7 @@ actor OCRService {
 
     /// Context comes only from directly detected, nearby lines in the same column, without propagation.
     nonisolated static func assignLanguages(to lines: [TextBlock], source: BarolensLanguage? = nil, languages: [BarolensLanguage]? = nil) -> [TextBlock] {
-        let detected = lines.map { detectLanguage($0.translationText, languages: languages) }
+        let detected = lines.map { detectLanguage(languageEvidence(for: $0), languages: languages) }
         return lines.enumerated().map { index, line in
             var language = detected[index]
             let letters = line.text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
@@ -273,15 +297,41 @@ actor OCRService {
                 }
             }
             if language == nil, let source {
-                language = detectLanguage(line.translationText, source: source, languages: languages)
+                language = detectLanguage(languageEvidence(for: line), source: source, languages: languages)
             }
             return TextBlock(id: line.id, text: line.text, bounds: line.bounds,
                              language: language, confidence: line.confidence, sourceLines: line.sourceLines)
         }
     }
 
+    nonisolated static func classifyParagraphs(_ input: [TextBlock], source: BarolensLanguage?,
+                                              languages: [BarolensLanguage]?) -> [TextBlock] {
+        let groups = paragraphGroups(input)
+        let assigned = assignLanguages(to: groups.map(mergeParagraph), source: source, languages: languages)
+        return zip(groups, assigned).flatMap { lines, paragraph -> [TextBlock] in
+            guard paragraph.language == nil, lines.count > 1 else { return [paragraph] }
+            // A failed group classification must not discard independently readable lines.
+            let classified = assignLanguages(to: lines, source: source, languages: languages)
+            guard classified.contains(where: { $0.language != nil }) else { return [paragraph] }
+            var runs: [[TextBlock]] = []
+            for line in classified {
+                if let language = line.language, let last = runs.last?.last?.language,
+                   last.isSameLanguage(as: language) {
+                    runs[runs.count - 1].append(line)
+                } else {
+                    runs.append([line])
+                }
+            }
+            return runs.map(mergeParagraph)
+        }
+    }
+
     /// Layout context is independent of scheduling cells and output line wrapping.
     nonisolated static func groupParagraphs(_ input: [TextBlock]) -> [TextBlock] {
+        paragraphGroups(input).map(mergeParagraph)
+    }
+
+    private nonisolated static func paragraphGroups(_ input: [TextBlock]) -> [[TextBlock]] {
         let lines = input.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !$0.bounds.isNull && !$0.bounds.isInfinite && $0.bounds.width > 0 && $0.bounds.height > 0
         }.sorted { lhs, rhs in
@@ -310,15 +360,18 @@ actor OCRService {
             }.min { verticalGap(groups[$0].last!.bounds, line.bounds) < verticalGap(groups[$1].last!.bounds, line.bounds) }
             if let candidate { groups[candidate].append(line) } else { groups.append([line]) }
         }
-        return groups.map { group in
-            let first = group[0]
-            let weight = group.reduce(0) { $0 + $1.text.count }
-            let confidence = group.reduce(Float(0)) { $0 + $1.confidence * Float($1.text.count) } / Float(weight)
-            return TextBlock(id: first.id, text: group.map(\.text).joined(separator: "\n"),
-                             bounds: group.dropFirst().reduce(first.bounds) { $0.union($1.bounds) },
-                             language: group.compactMap(\.language).first, confidence: confidence,
-                             sourceLines: group.flatMap(\.sourceLines))
-        }
+        return groups
+    }
+
+    private nonisolated static func mergeParagraph(_ group: [TextBlock]) -> TextBlock {
+        let first = group[0]
+        if group.count == 1 { return first }
+        let weight = group.reduce(0) { $0 + $1.text.count }
+        let confidence = group.reduce(Float(0)) { $0 + $1.confidence * Float($1.text.count) } / Float(weight)
+        return TextBlock(id: first.id, text: group.map(\.text).joined(separator: "\n"),
+                         bounds: group.dropFirst().reduce(first.bounds) { $0.union($1.bounds) },
+                         language: group.compactMap(\.language).first, confidence: confidence,
+                         sourceLines: group.flatMap(\.sourceLines))
     }
 
     private nonisolated static func endsSentence(_ text: String) -> Bool {
@@ -375,7 +428,7 @@ actor OCRService {
         (0xAC00...0xD7AF).contains(value) || (0x1100...0x11FF).contains(value) || (0x3130...0x318F).contains(value)
     }
     private nonisolated static func isKana(_ value: UInt32) -> Bool {
-        (0x3041...0x3096).contains(value) || (0x30A1...0x30FA).contains(value) || (0xFF66...0xFF9D).contains(value)
+        (0x3041...0x3096).contains(value) || (0x30A1...0x30FA).contains(value) || value == 0x30FC || (0xFF66...0xFF9D).contains(value)
     }
     private nonisolated static func isHan(_ value: UInt32) -> Bool {
         (0x3400...0x4DBF).contains(value) || (0x4E00...0x9FFF).contains(value) || (0x20000...0x2FA1F).contains(value)

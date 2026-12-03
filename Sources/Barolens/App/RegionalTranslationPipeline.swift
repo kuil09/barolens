@@ -75,6 +75,7 @@ import Combine
     private let analysis: FrameAnalysis
     private let translator: any TranslationEngine
     private let recognize: Recognizer
+    private let rasterize: @MainActor (CIImage) -> CGImage?
     private let now: @MainActor () -> Double
     private let automatic: Bool
     private let serviceTimeout: Duration
@@ -123,10 +124,12 @@ import Combine
 
     init(translator: any TranslationEngine, analysis: FrameAnalysis = FrameAnalysis(),
          automatic: Bool = true, now: @escaping @MainActor () -> Double = { ProcessInfo.processInfo.systemUptime },
-         recognize: Recognizer? = nil, scheduleWake: WakeScheduler? = nil, serviceTimeout: Duration = .seconds(15)) {
+         recognize: Recognizer? = nil, rasterize: (@MainActor (CIImage) -> CGImage?)? = nil,
+         scheduleWake: WakeScheduler? = nil, serviceTimeout: Duration = .seconds(15)) {
         self.translator = translator; self.analysis = analysis
         self.automatic = automatic; self.now = now
         self.serviceTimeout = serviceTimeout
+        self.rasterize = rasterize ?? { analysis.cgImage($0) }
         self.scheduleWake = scheduleWake ?? { delay, action in
             let task = Task { @MainActor in
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
@@ -172,10 +175,19 @@ import Combine
         frameStamp = recordingFrame.map { FrameStamp(id: $0.id, contextID: $0.contextID,
             capturedAt: $0.capturedAt, pointSize: $0.pointSize) }
         latest = image; diagnostics.retainedFrames = 1
-        if scheduler.observe(fingerprint ?? analysis.fingerprint(image), at: now()) {
-            records = []; diagnostics.sceneResets += 1
-            // Broad scene replacement is a global invalidation, unlike a local animation.
-            if !recordingActive { translator.cancel() }
+        let previousEpoch = scheduler.epoch
+        let broadChange = scheduler.observe(fingerprint ?? analysis.fingerprint(image), at: now())
+        if broadChange {
+            diagnostics.sceneResets += 1
+            // Broad activity still schedules a fresh full-frame OCR. Keep records only
+            // where the paint area and every source line have not changed.
+            records.removeAll { record in
+                record.epoch != previousEpoch ||
+                    !scheduler.pixelsUnchanged(record.block.bounds, since: record.generation) ||
+                    !record.block.sourceLines.allSatisfy { scheduler.pixelsUnchanged($0.bounds, since: record.generation) }
+            }
+            for index in records.indices { records[index].epoch = scheduler.epoch }
+            if records.isEmpty && !recordingActive { translator.cancel() }
         }
         var hidden = false
         for index in records.indices {
@@ -185,11 +197,16 @@ import Combine
                 records[index].needsTranslation = false
             }
         }
-        if hidden || records.isEmpty { publish() }
+        if broadChange || hidden || records.isEmpty { publish() }
         startWorkers()
     }
     private func valid(_ record: Record) -> Bool {
         unchanged(record.block, since: record.generation, epoch: record.epoch)
+    }
+    private func currentIndex(for record: Record) -> Int? {
+        records.firstIndex { candidate in
+            candidate.block.id == record.block.id && sameParagraph(candidate.block, record.block) && valid(candidate)
+        }
     }
     private func unchanged(_ block: TextBlock, since generation: UInt64, epoch: UInt64) -> Bool {
         // The output covers the union, so newly appearing content between lines
@@ -280,7 +297,7 @@ import Combine
     @discardableResult func recognizeNext() async -> Bool {
         guard diagnostics.activeOCR == 0, let context, let image = latest else { return false }
         let selected = scheduler.due(at: now())
-        guard !selected.isEmpty, let cg = analysis.cgImage(image) else { return false }
+        guard !selected.isEmpty, let cg = rasterize(image) else { return false }
         let generation = scheduler.generation, epoch = scheduler.epoch
         let hardGeneration = self.hardGeneration, stamp = frameStamp
         let observedAt = now()
@@ -396,11 +413,10 @@ import Combine
             }
             guard available == .installed else { throw PipelineError.languageNotReady }
             guard self.hardGeneration == hardGeneration, self.context == context, !Task.isCancelled else { return true }
-            if epoch != scheduler.epoch && recordingRequests.isEmpty { return true }
             let current = batch.filter { record in
-                valid(record) || recordingRequests.contains { sameParagraph($0.block, record.block) }
+                currentIndex(for: record) != nil || recordingRequests.contains { sameParagraph($0.block, record.block) }
             }
-            for stale in batch where !valid(stale) {
+            for stale in batch where currentIndex(for: stale) == nil {
                 diagnostics.discardedResults += 1
                 scheduler.retry(scheduler.cells(intersecting: stale.block.bounds), at: now(), sourceChanged: true)
             }
@@ -421,11 +437,9 @@ import Combine
                         outputs: [.init(id: request.block.id, text: output.text)]))
                 }
             }
-            guard epoch == scheduler.epoch, self.context == context, !Task.isCancelled else { return true }
+            guard self.hardGeneration == hardGeneration, self.context == context, !Task.isCancelled else { return true }
             for record in current {
-                guard valid(record), let index = records.firstIndex(where: {
-                    $0.block.id == record.block.id && sameParagraph($0.block, record.block) && valid($0)
-                }) else {
+                guard let index = currentIndex(for: record) else {
                     diagnostics.discardedResults += 1
                     scheduler.retry(scheduler.cells(intersecting: record.block.bounds), at: now(), sourceChanged: true)
                     continue
@@ -445,13 +459,18 @@ import Combine
                 onStatus?(L10n.text("Translated areas: %1$@ · On device", String(describing: display.count)))
             }
         } catch {
-            if epoch == scheduler.epoch, !Task.isCancelled {
-                if error is AsyncStageError { translator.cancel() }
-                // Missing packs need user action, not a background polling loop.
-                if !(error is PipelineError) {
-                    for record in batch { scheduler.retry(scheduler.cells(intersecting: record.block.bounds), at: now()) }
+            if self.hardGeneration == hardGeneration, self.context == context, !Task.isCancelled {
+                let affected = batch.filter { currentIndex(for: $0) != nil }
+                if epoch == scheduler.epoch || !affected.isEmpty {
+                    if error is AsyncStageError { translator.cancel() }
+                    // Missing packs need user action, not a background polling loop.
+                    if !(error is PipelineError) {
+                        for record in affected {
+                            scheduler.retry(scheduler.cells(intersecting: record.block.bounds), at: now())
+                        }
+                    }
+                    onStatus?(error.localizedDescription)
                 }
-                onStatus?(error.localizedDescription)
             }
         }
         return true

@@ -109,3 +109,63 @@ private func line(_ text: String, x: CGFloat = 0.1, y: CGFloat = 0.8,
     #expect(!TextBlock.continuesWrappedDecimal(after: "今天是第36.", with: "08 步繼續操作"))
     #expect(!TextBlock.continuesWrappedDecimal(after: "The index ended at 36.", with: "08% of participants voted."))
 }
+
+@Test func japanesePostsKeepLongVowelsAndLaughterWithoutChangingTranslationText() {
+    let upper = "プログラミングを勉強しながらコーディングの練習を続けています"
+    let post = ["今日はアイスアメリカーノを二杯も飲んだｗｗ", "朝から友達の冗談を聞いて笑ったw", "明日は温かいお茶を飲みたいな😂"]
+    let catalog: [BarolensLanguage] = [.japanese, .korean, .english]
+    #expect(OCRService.detectLanguage(upper, source: .japanese, languages: catalog) == .japanese)
+    let input = post.enumerated().map { idx, text in
+        line(text, y: 0.8 - CGFloat(idx) * 0.035, width: 0.65 - CGFloat(idx) * 0.10,
+             language: OCRService.detectLanguage(text))
+    }
+    let grouped = OCRService.classifyParagraphs(input, source: .japanese, languages: catalog)
+    #expect(grouped.count == 1)
+    #expect(grouped.first?.language == .japanese)
+    #expect(grouped.first?.translationText == post.joined())
+    for foreign in ["www", "This w stands alone.", "한국어와日本語です", "ー"] {
+        #expect(OCRService.detectLanguage(foreign, source: .japanese, languages: catalog) != .japanese)
+    }
+}
+
+@Test func unclassifiedLineDoesNotDropKnownJapaneseNeighbors() {
+    let phrases = ["今日は外でゆっくり昼ご飯を食べます",
+                   "詳細 ExampleProductName 公式サイトをご確認ください",
+                   "明日も同じ場所で友達と昼ご飯を食べます"]
+    let lines = phrases.enumerated().map { idx, text in
+        line(text, y: 0.8 - CGFloat(idx) * 0.035, width: 0.55,
+             language: OCRService.detectLanguage(text))
+    }
+    let result = OCRService.classifyParagraphs(lines, source: .japanese, languages: [.japanese, .english, .korean])
+    #expect(result.map(\.language) == [.japanese, nil, .japanese])
+    #expect(result.filter { $0.language == .japanese }.map(\.translationText) == [phrases[0], phrases[2]])
+    let product = "詳しくは ExampleProductName を見てください"
+    #expect(OCRService.detectLanguage(product, source: .japanese) == .japanese)
+    #expect(OCRService.detectLanguage("ExampleProductName 日本語", source: .japanese) != .japanese)
+    var mixed = lines
+    mixed[1] = line("오늘은 밖에서 점심 식사를 합니다", y: 0.765, width: 0.55, language: .korean)
+    let separated = OCRService.classifyParagraphs(mixed, source: .japanese, languages: [.japanese, .korean])
+    #expect(separated.map(\.language) == [.japanese, .korean, .japanese])
+}
+
+@Test func confidentKoreanAndTraditionalChineseLinesSurviveUncertainNeighbors() throws {
+    let traditional = try #require(BarolensLanguage(rawValue: "zh-TW"))
+    let catalog: [BarolensLanguage] = [.korean, .japanese, .english, traditional]
+    let examples: [(BarolensLanguage, [String])] = [
+        (.korean, ["바람이 거세게 불어서 창문부터 닫아 주세요",
+                    "주문 정보 ExampleProductName 공식 사이트를 확인하세요",
+                    "오후에는 기온이 조금 더 내려갈 것 같습니다"]),
+        (traditional, ["請將剛剛變更的資料儲存之後再關閉這個視窗",
+                       "請開啟 ExampleProductName 官方網站查看相關資訊",
+                       "設定完成後我們會將確認通知傳送給您"])
+    ]
+    for (source, phrases) in examples {
+        let input = phrases.enumerated().map { idx, text in
+            line(text, y: 0.8 - CGFloat(idx) * 0.035, width: 0.55,
+                 language: OCRService.detectLanguage(text, languages: catalog))
+        }
+        let result = OCRService.classifyParagraphs(input, source: source, languages: catalog)
+        #expect(result.map { $0.language } == [source, nil, source])
+        #expect(result.filter { $0.language == source }.map { $0.translationText } == [phrases[0], phrases[2]])
+    }
+}

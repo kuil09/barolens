@@ -41,6 +41,12 @@ private func paragraph(_ text: String, bounds: CGRect = stableBounds) -> TextBlo
             let submitted = blocks
             await ocrAction?()
             return submitted
+        }, rasterize: { image in
+            // Scheduling regressions use injected text and fingerprints. Avoid
+            // depending on a live compositor in this non-Vision test harness.
+            CGContext(data: nil, width: Int(image.extent.width), height: Int(image.extent.height),
+                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
         })
     func feed(at time: Double, _ fingerprint: FrameFingerprint? = nil) {
         self.time.value = time
@@ -413,4 +419,37 @@ private func paragraph(_ text: String, bounds: CGRect = stableBounds) -> TextBlo
     #expect(scheduler.lastChangedPixels == 0)
     #expect(scheduler.nextDeadline == deadline)
     #expect(scheduler.due(at: 0.45).contains(23))
+}
+
+@Test @MainActor func stableTextIsNotClearedOrRetranslatedByLargeChangesOutsideItsArea() async {
+    let h = Harness()
+    await h.initial()
+    let stableID = h.pipeline.display.first?.id
+    // 24 of 40 cells change, avoiding the text and its padding.
+    let outside = (Array(0..<29) + Array(64..<80)).flatMap { row in (0..<128).map { row * 128 + $0 } }
+    h.feed(at: 0.6, sample(outside))
+    #expect(h.pipeline.diagnostics.sceneResets == 1)
+    #expect(h.pipeline.display.first?.id == stableID)
+    h.time.value = 0.75
+    #expect(await h.pipeline.recognizeNext())
+    #expect(!(await h.pipeline.translateNext()))
+    #expect(h.engine.inputs.flatMap { $0 }.count == 1)
+    #expect(h.pipeline.display.first?.id == stableID)
+    // Real content entering the write area must still hide the former translation.
+    h.feed(at: 1.0, sample(outside + [36 * 128 + 20]))
+    #expect(h.pipeline.display.isEmpty)
+}
+
+@Test @MainActor func broadUnrelatedChangeDoesNotInvalidateAlreadyRunningTranslation() async {
+    let h = Harness()
+    h.feed(at: 0)
+    h.time.value = 0.13
+    #expect(await h.pipeline.recognizeNext())
+    let outside = (Array(0..<29) + Array(64..<80)).flatMap { row in (0..<128).map { row * 128 + $0 } }
+    h.engine.action = { [unowned h] in h.feed(at: 0.6, sample(outside)) }
+    #expect(await h.pipeline.translateNext())
+    #expect(h.pipeline.diagnostics.sceneResets == 1)
+    #expect(h.engine.cancellations == 0)
+    #expect(h.pipeline.display.count == 1)
+    #expect(h.engine.inputs.flatMap { $0 }.count == 1)
 }

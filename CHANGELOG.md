@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.15 — build 25
+
+- Keep confirmed Japanese lines when a nearby uncertain line cannot be classified. Preserve long-vowel marks, common social-post laughter, and bounded inline identifiers without changing translation input.
+- Retain stable translations during unrelated screen changes, while hiding a translation if content changes where it is drawn.
+- Align installer icons and verify the Finder layout in the mounted image before distribution.
+
 ## 0.1.0-beta.14 — build 24
 
 - Choose the capture display by the translation area and retry the initial frame when the display is temporarily unavailable or the active Space changes.
