@@ -25,3 +25,22 @@ import Foundation
     #expect(current != CaptureLayout(displayID: 1, displayFrame: display, globalRect: region.insetBy(dx: 1, dy: 0), scale: 2))
     #expect(current != CaptureLayout(displayID: 1, displayFrame: display, globalRect: region, scale: 1))
 }
+
+@Test func captureTargetFollowsBodyInsteadOfFocusedDisplay() {
+    let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let secondary = CGRect(x: -1920, y: 120, width: 1920, height: 1080)
+    let onSecondary = CGRect(x: -1100, y: 280, width: 800, height: 500)
+    let crossing = CGRect(x: -600, y: 280, width: 800, height: 500)
+    let even = CGRect(x: -400, y: 280, width: 800, height: 500)
+    #expect(CaptureLayout.displayIndex(for: onSecondary, frames: [main, secondary], preferred: 0) == 1)
+    #expect(CaptureLayout.displayIndex(for: crossing, frames: [main, secondary], preferred: 0) == 1)
+    #expect(CaptureLayout.displayIndex(for: even, frames: [main, secondary], preferred: 1) == 1)
+    #expect(CaptureLayout.displayIndex(for: onSecondary, frames: [main], preferred: 0) == nil)
+}
+
+@Test func captureStartupRetriesTemporaryDisplayMismatchWithoutRetryingPermission() {
+    #expect(CaptureError.shouldRetryStartup(after: CaptureError.displayUnavailable, attempt: 0))
+    #expect(!CaptureError.shouldRetryStartup(after: CaptureError.displayUnavailable, attempt: 1))
+    #expect(!CaptureError.shouldRetryStartup(after: CaptureError.permissionRequired, attempt: 0))
+    #expect(!CaptureError.shouldRetryStartup(after: CancellationError(), attempt: 0))
+}

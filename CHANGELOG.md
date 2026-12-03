@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.14 — build 24
+
+- Choose the capture display by the translation area and retry the initial frame when the display is temporarily unavailable or the active Space changes.
+- Avoid repeated pixel comparisons on identical screen samples while preserving pending OCR deadlines.
+- Keep Apple Vision and Apple Translation unchanged.
+
 ## 0.1.0-beta.13 — build 23
 
 - Translate Chinese prose that contains inline labels such as AI, Fed, and S&P 500 without replacing Apple Vision or merging independent text in neighboring languages.

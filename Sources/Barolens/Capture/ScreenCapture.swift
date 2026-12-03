@@ -26,6 +26,22 @@ struct CaptureLayout: Equatable {
                   globalRect: globalRect, scale: screen.backingScaleFactor)
     }
 
+    /// A transient key-window change must not choose a display with no capture pixels.
+    static func displayIndex(for region: CGRect, frames: [CGRect], preferred: Int?) -> Int? {
+        var best: Int?
+        var bestArea: CGFloat = 0
+        for (index, frame) in frames.enumerated() {
+            let overlap = region.intersection(frame)
+            guard !overlap.isNull, !overlap.isEmpty else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea || (area == bestArea && index == preferred) {
+                best = index
+                bestArea = area
+            }
+        }
+        return best
+    }
+
     init(displayID: UInt32, displayFrame: CGRect, globalRect: CGRect, scale: CGFloat) {
         self.displayID = displayID; self.displayFrame = displayFrame
         self.globalRect = globalRect; self.scale = scale
@@ -44,7 +60,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onFrame: ((CapturedFrame) -> Void)?
     var onFailure: ((String, UInt64) -> Void)?
 
-    func start(globalRect: CGRect, screen: NSScreen, version: UInt64) async throws {
+    func start(version: UInt64, resolveLayout: @MainActor () -> CaptureLayout?) async throws {
         requestSerial &+= 1
         let request = requestSerial
         firstFrame.reset(to: request)
@@ -58,18 +74,20 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         // Retry a timed-out first connection once, without another toggle or permission prompt.
         for attempt in 0...1 {
             do {
-                try await connect(globalRect: globalRect, screen: screen, request: request)
+                guard let layout = resolveLayout() else { throw CaptureError.displayUnavailable }
+                try await connect(layout: layout, request: request)
                 return
             } catch {
                 guard request == requestSerial, !Task.isCancelled else { throw CancellationError() }
-                guard error is AsyncStageError, attempt == 0 else { throw error }
+                guard CaptureError.shouldRetryStartup(after: error, attempt: attempt) else { throw error }
                 firstFrame.reset(to: request)
-                Logger(subsystem: "dev.local.barolens", category: "Startup").notice("Retrying first capture frame")
+                Logger(subsystem: "dev.local.barolens", category: "Startup").notice("Retrying capture startup: \(error.localizedDescription, privacy: .public)")
+                try await Task.sleep(for: .milliseconds(250))
             }
         }
     }
 
-    private func connect(globalRect: CGRect, screen: NSScreen, request: UInt64) async throws {
+    private func connect(layout: CaptureLayout, request: UInt64) async throws {
         // Keep SDK reference types on MainActor; only the Void completion crosses the deadline.
         var shared: SCShareableContent?
         try await AsyncStage.run(timeout: .seconds(8), stage: "captureContent") {
@@ -77,15 +95,14 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard request == requestSerial, !Task.isCancelled else { throw CancellationError() }
         guard let content = shared else { throw CaptureError.displayUnavailable }
-        guard let screenID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-              let display = content.displays.first(where: { $0.displayID == screenID.uint32Value }) else {
+        guard let display = content.displays.first(where: { $0.displayID == layout.displayID }) else {
             throw CaptureError.displayUnavailable
         }
         let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
         let config = SCStreamConfiguration()
-        config.sourceRect = BarolensGeometry.captureRect(global: globalRect, display: screen.frame)
-        let pixelSize = BarolensGeometry.pixels(points: globalRect.size, scale: screen.backingScaleFactor)
+        config.sourceRect = BarolensGeometry.captureRect(global: layout.globalRect, display: layout.displayFrame)
+        let pixelSize = BarolensGeometry.pixels(points: layout.globalRect.size, scale: layout.scale)
         config.width = max(1, Int(pixelSize.width)); config.height = max(1, Int(pixelSize.height))
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         config.queueDepth = 3
@@ -109,7 +126,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             try await firstFrame.wait(for: request)
             guard request == requestSerial, !Task.isCancelled else { throw CancellationError() }
-            activeLayout = CaptureLayout(globalRect: globalRect, screen: screen)
+            activeLayout = layout
             Logger(subsystem: "dev.local.barolens", category: "Startup")
                 .notice("Capture connected with a complete frame: \(request, privacy: .public)")
         } catch {
@@ -171,6 +188,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 enum CaptureError: LocalizedError {
     case displayUnavailable
     case permissionRequired
+    static func shouldRetryStartup(after error: any Error, attempt: Int) -> Bool {
+        guard attempt == 0 else { return false }
+        if error is AsyncStageError { return true }
+        if case .displayUnavailable? = error as? CaptureError { return true }
+        return false
+    }
+
     var errorDescription: String? {
         switch self {
         case .displayUnavailable: L10n.text("Display not found. Move the overlay onto a display and start again.")

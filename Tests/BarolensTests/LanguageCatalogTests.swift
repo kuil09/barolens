@@ -135,3 +135,26 @@ private let french = BarolensLanguage(rawValue: "fr")!
         print("INSTALLED_TRANSLATION \(source.rawValue)->\(target.rawValue): \(translated)")
     }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["BAROLENS_TEST_INSTALLED_LANGUAGES"] == "1"))
+@MainActor func installedTaiwanTraditionalChineseTranslatesInBothDirections() async throws {
+    let traditional = try #require(BarolensLanguage(rawValue: "zh-TW"))
+    let engine = AppleTranslationEngine()
+    let cases = [
+        (traditional, BarolensLanguage.korean, "這三份文件尚未儲存，請勿關閉視窗。"),
+        (BarolensLanguage.korean, traditional, "이 문서 세 개를 저장하기 전에는 창을 닫지 마세요.")
+    ]
+    for (source, target, text) in cases {
+        let status = await engine.availability(source: source, target: target)
+        guard status == .installed else {
+            Issue.record("Translation pack not ready: \(source.rawValue) → \(target.rawValue): \(status)")
+            continue
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let result = try await engine.translate([TranslationInput(id: UUID(), text: text, source: source, target: target)])
+        let translated = try #require(result.first?.text)
+        #expect(!translated.isEmpty && translated != text)
+        let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+        print("TAIWAN_SYNTHETIC_TRANSLATION \(source.rawValue)->\(target.rawValue) ms=\(elapsed)")
+    }
+}

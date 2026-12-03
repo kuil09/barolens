@@ -139,6 +139,9 @@ final class BarolensAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         observations.observe(workspace, name: NSWorkspace.didWakeNotification) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.status = L10n.text("Your Mac woke from sleep. Start translation again when ready.") }
         }
+        observations.observe(workspace, name: NSWorkspace.activeSpaceDidChangeNotification) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recoverPendingCaptureAfterSpaceChange() }
+        }
         observations.observe(.default, name: NSApplication.didChangeScreenParametersNotification) { [weak self] _ in
             MainActor.assumeIsolated { self?.screenParametersChanged() }
         }
@@ -461,18 +464,40 @@ final class BarolensAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             await finish?.value
         }
     }
+    private func captureRegion() -> CGRect {
+        BarolensCaptureRegion.screenRect(surface: surface, window: surface.window ?? overlay)
+    }
+    private func captureScreen(for rect: CGRect) -> NSScreen? {
+        let screens = NSScreen.screens
+        let preferred = screens.firstIndex { $0 === surface.window?.screen }
+        guard let index = CaptureLayout.displayIndex(for: rect, frames: screens.map(\.frame), preferred: preferred) else {
+            return nil
+        }
+        return screens[index]
+    }
+    private func currentCaptureLayout() -> CaptureLayout? {
+        let rect = captureRegion()
+        guard let screen = captureScreen(for: rect) else { return nil }
+        return CaptureLayout(globalRect: rect, screen: screen)
+    }
+    private func recoverPendingCaptureAfterSpaceChange() {
+        // Do not reset a healthy stream or restart an explicitly paused session.
+        guard model.running, !model.hasFrame, overlay?.isVisible == true else { return }
+        restart(reason: "activeSpaceChanged")
+    }
     private func screenParametersChanged() {
-        guard model.running, let overlay else { return }
-        if let screen = overlay.screen ?? NSScreen.main {
-            let rect = BarolensCaptureRegion.screenRect(surface: surface, window: surface.window ?? overlay)
-            if let layout = CaptureLayout(globalRect: rect, screen: screen), model.capture.activeLayout == layout {
-                if recording.isRecording {
-                    Logger(subsystem: "dev.local.barolens", category: "Recording").notice("Screen notification retained recording: capture layout unchanged")
-                }
-                return
+        guard model.running, overlay != nil, !arranging, !overlay.synchronizingBody else { return }
+        if let layout = currentCaptureLayout(), model.capture.activeLayout == layout {
+            if recording.isRecording {
+                Logger(subsystem: "dev.local.barolens", category: "Recording").notice("Screen notification retained recording: capture layout unchanged")
             }
+            return
         }
         restart(reason: "screenParameters")
+    }
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard notification.object as? NSWindow === overlay else { return }
+        screenParametersChanged()
     }
     private func restart(reason: String = "explicit") {
         guard overlay != nil, overlay.isVisible, !overlay.isMiniaturized else { return }
@@ -495,12 +520,16 @@ final class BarolensAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 await previous?.value
                 try Task.checkCancellation()
                 try await Task.sleep(for: .milliseconds(180))
-                guard let screen = overlay.screen ?? NSScreen.main else { throw CaptureError.displayUnavailable }
-                arranging = true
-                overlay.clampPair(to: screen.visibleFrame)
-                arranging = false
-                let contentRect = BarolensCaptureRegion.screenRect(surface: surface, window: surface.window ?? overlay)
-                try await model.capture.start(globalRect: contentRect, screen: screen, version: version)
+                try await model.capture.start(version: version) {
+                    // Re-evaluate the display on each attempt; screen metadata can settle
+                    // after the user has already clicked Start in a full-screen Space.
+                    let rect = captureRegion()
+                    guard let screen = captureScreen(for: rect) ?? overlay.screen ?? NSScreen.main else { return nil }
+                    arranging = true
+                    overlay.clampPair(to: screen.visibleFrame)
+                    arranging = false
+                    return currentCaptureLayout()
+                }
                 guard model.regionVersion == version else { return }
                 // The first complete frame sets the connected status. Never overwrite
                 // OCR/translation progress that may already have arrived during startup.
@@ -530,10 +559,7 @@ final class BarolensAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         overlay.synchronizeBody()
         guard overlay.isVisible, resumeAfterArrangement || model.running else { return }
         resumeAfterArrangement = false
-        if let screen = overlay.screen ?? NSScreen.main {
-            let rect = BarolensCaptureRegion.screenRect(surface: surface, window: surface.window ?? overlay)
-            if let layout = CaptureLayout(globalRect: rect, screen: screen), model.capture.activeLayout == layout { return }
-        }
+        if let layout = currentCaptureLayout(), model.capture.activeLayout == layout { return }
         restart(reason: "windowMoved")
     }
     func windowWillStartLiveResize(_ notification: Notification) {

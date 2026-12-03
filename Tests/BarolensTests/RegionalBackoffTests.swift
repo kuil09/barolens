@@ -391,3 +391,26 @@ private func paragraph(_ text: String, bounds: CGRect = stableBounds) -> TextBlo
     #expect(engine.inputs.flatMap { $0 }.filter { $0.text == body.block.text }.count == 1)
     #expect(engine.cancellations == 0)
 }
+
+@Test func identicalFramePreservesPendingOCRAndPixelRevision() {
+    var scheduler = RegionalBackoff()
+    _ = scheduler.observe(sample(), at: 0)
+    let initial = scheduler.due(at: 0.13)
+    scheduler.dispatched(initial, at: 0.13)
+    scheduler.checked(initial, submitted: scheduler.generation, at: 0.13)
+    let changed = sample([changingPixel])
+    _ = scheduler.observe(changed, at: 0.3)
+    #expect(scheduler.lastChangedPixels == 1)
+    let revision = scheduler.generation
+    let deadline = scheduler.nextDeadline
+    let epoch = scheduler.epoch
+    let identical = FrameFingerprint(bytes: changed.bytes.map { $0 })
+    let broad = scheduler.observe(identical, at: 0.35)
+    #expect(!broad)
+    #expect(scheduler.generation == revision + 1)
+    #expect(scheduler.pixels[changingPixel] == revision)
+    #expect(scheduler.epoch == epoch)
+    #expect(scheduler.lastChangedPixels == 0)
+    #expect(scheduler.nextDeadline == deadline)
+    #expect(scheduler.due(at: 0.45).contains(23))
+}

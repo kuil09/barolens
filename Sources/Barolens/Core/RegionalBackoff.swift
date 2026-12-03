@@ -59,6 +59,12 @@ struct RegionalBackoff {
             }
             return false
         }
+        // A static screen can deliver many identical bitmaps. Preserve the
+        // generation and OCR deadlines without walking every pixel in Swift.
+        if previous == frame.bytes {
+            lastChangedPixels = 0
+            return false
+        }
         var changed: Set<Int> = []
         var count = 0
         for index in pixels.indices {
