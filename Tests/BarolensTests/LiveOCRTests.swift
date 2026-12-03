@@ -104,3 +104,33 @@ import Testing
     #expect(combined.contains("那斯達克") && combined.contains("S&P") && combined.contains("356.02"))
     #expect(combined.contains("36.08") && combined.contains("0.50"))
 }
+
+@Test @MainActor func visionKeepsChineseProseWithNamesAndLeavesEnglishUIUnselected() async throws {
+    let width = 2000, height = 320
+    let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let font = try #require(NSFont(name: "PingFangSC-Regular", size: 36))
+    let chinese = try #require(BarolensLanguage(rawValue: "zh-CN"))
+    let languages: [BarolensLanguage] = [chinese, .english, .korean, .japanese]
+    context.setFillColor(NSColor.white.cgColor)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    let rows = ["刚刚，Telegram 创始人 Pavel Durov 在 Blockchain Life 2026 大会上发布消息。",
+                "Please save your changes before closing this window."]
+    for (index, text) in rows.enumerated() {
+        (text as NSString).draw(at: CGPoint(x: 30, y: 240 - index * 100),
+            withAttributes: [.font: index == 0 ? font : NSFont.systemFont(ofSize: 36), .foregroundColor: NSColor.black])
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let blocks = try await OCRService().recognize(#require(context.makeImage()), source: chinese, languages: languages)
+    let pipeline = RegionalTranslationPipeline.Context(source: chinese, target: .korean, languages: languages)
+    let selected = blocks.filter { RegionalTranslationPipeline.accepts($0, in: pipeline) }
+    let body = try #require(selected.first { $0.text.contains("创始人") }, "OCR: \(blocks.map(\.text))")
+    #expect(body.translationText.contains("Pavel Durov"))
+    #expect(body.translationText.contains("Blockchain Life 2026"))
+    let english = try #require(blocks.first { $0.text.contains("before closing") })
+    #expect(english.language == .english)
+    #expect(!RegionalTranslationPipeline.accepts(english, in: pipeline))
+    #expect(body.bounds.intersection(english.bounds).isNull)
+}
