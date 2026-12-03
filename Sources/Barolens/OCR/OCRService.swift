@@ -239,7 +239,8 @@ actor OCRService {
         if "のがはをにへとでも".contains(particle) {
             return rest.contains { isKana($0.value) && $0.value != 0x30FC }
         }
-        if "의은는이가을를에와과로도".contains(particle) {
+        // These are grammar code points, not localized application text.
+        if "\u{C758}\u{C740}\u{B294}\u{C774}\u{AC00}\u{C744}\u{B97C}\u{C5D0}\u{C640}\u{ACFC}\u{B85C}\u{B3C4}".contains(particle) {
             return rest.contains { isHangul($0.value) }
         }
         if "的在".contains(particle) {
