@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.16 — build 26
+
+- Keep names, identifiers and dates in Chinese, Korean and Japanese sentences instead of dropping the surrounding text.
+- Keep independently identifiable foreign sentences separate, even when languages share an alphabet. Do not paint an entire mixed line when Vision cannot locate its separate runs.
+- Keep Apple Vision, Apple Translation and vertical-writing scope unchanged.
+
 ## 0.1.0-beta.15 — build 25
 
 - Keep confirmed Japanese lines when a nearby uncertain line cannot be classified. Preserve long-vowel marks, common social-post laughter, and bounded inline identifiers without changing translation input.
