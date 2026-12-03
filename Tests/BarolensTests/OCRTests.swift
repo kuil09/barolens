@@ -130,7 +130,7 @@ private func line(_ text: String, x: CGFloat = 0.1, y: CGFloat = 0.8,
 
 @Test func unclassifiedLineDoesNotDropKnownJapaneseNeighbors() {
     let phrases = ["今日は外でゆっくり昼ご飯を食べます",
-                   "詳細 ExampleProductName 公式サイトをご確認ください",
+                   "詳細 exampleproductname 公式サイトをご確認ください",
                    "明日も同じ場所で友達と昼ご飯を食べます"]
     let lines = phrases.enumerated().map { idx, text in
         line(text, y: 0.8 - CGFloat(idx) * 0.035, width: 0.55,
@@ -153,10 +153,10 @@ private func line(_ text: String, x: CGFloat = 0.1, y: CGFloat = 0.8,
     let catalog: [BarolensLanguage] = [.korean, .japanese, .english, traditional]
     let examples: [(BarolensLanguage, [String])] = [
         (.korean, ["바람이 거세게 불어서 창문부터 닫아 주세요",
-                    "주문 정보 ExampleProductName 공식 사이트를 확인하세요",
+                    "주문 정보 exampleproductname 공식 사이트를 확인하세요",
                     "오후에는 기온이 조금 더 내려갈 것 같습니다"]),
         (traditional, ["請將剛剛變更的資料儲存之後再關閉這個視窗",
-                       "請開啟 ExampleProductName 官方網站查看相關資訊",
+                       "請開啟 exampleproductname 官方網站查看相關資訊",
                        "設定完成後我們會將確認通知傳送給您"])
     ]
     for (source, phrases) in examples {
@@ -168,4 +168,92 @@ private func line(_ text: String, x: CGFloat = 0.1, y: CGFloat = 0.8,
         #expect(result.map { $0.language } == [source, nil, source])
         #expect(result.filter { $0.language == source }.map { $0.translationText } == [phrases[0], phrases[2]])
     }
+}
+
+@Test func reportedMixedChinesePostPreservesCompleteTranslationInput() throws {
+    let chinese = try #require(BarolensLanguage(rawValue: "zh-CN"))
+    let catalog: [BarolensLanguage] = [chinese, .korean, .english, .japanese]
+    let post = [
+        "卧槽， Telegram 生态可能要迎来一轮大爆发！",
+        "刚刚， Telegram 创始人 Pavel Durov 在 Blockchain Life 2026 大会上放出一系列消息。",
+        "AI、社交媒体、免费云服务、预测市场、加密支付、DeFi，他几乎把硅谷最热门的几个赛道全部搬进了 Telegram。",
+        "1. Telegram 新闻信息流",
+    ]
+    for original in post {
+        let input = line(original, width: 0.8, language: nil)
+        let result = OCRService.classifyParagraphs([input], source: chinese, languages: catalog)
+        #expect(result.first?.language == chinese, Comment(rawValue: original))
+        #expect(result.first?.translationText == original)
+        #expect(result.first?.bounds == input.bounds)
+        #expect(OCRService.languageRuns(in: original).isEmpty)
+    }
+    let wrapped = [line("刚刚， Telegram 创始人 Pavel Durov 在 Blockchain Life 2026 大会上放出一系", width: 0.85, language: nil),
+                   line("列消息。", y: 0.765, width: 0.15, language: nil)]
+    let result = OCRService.classifyParagraphs(wrapped, source: chinese, languages: catalog)
+    #expect(result.count == 1)
+    #expect(result.first?.language == chinese)
+    #expect(result.first?.translationText.contains("Blockchain Life 2026") == true)
+}
+
+@Test @MainActor func mixedPassagesKeepSeparateSentencesInTheirOwnLanguages() throws {
+    let traditional = try #require(BarolensLanguage(rawValue: "zh-TW"))
+    let cases: [(String, BarolensLanguage)] = [
+        ("請開啟 ExampleProductName 官方網站查看相關資訊。", traditional),
+        ("최신 소식은 Telegram 공식 채널에서 확인해 주세요.", .korean),
+        ("次のニュースは Telegram の公式チャンネルから公開されます。", .japanese),
+    ]
+    let english = "Please save any unsaved changes before closing."
+    for (sentence, language) in cases {
+        #expect(OCRService.detectLanguage(sentence) == language)
+        let mixed = sentence + " " + english
+        let runs = OCRService.languageRuns(in: mixed)
+        #expect(runs.map(\.language) == [language, .english])
+        #expect(runs.map { String(mixed[$0.range]) } == [sentence, english])
+        #expect(OCRService.detectLanguage(mixed, source: language) == nil)
+    }
+    let sameScript = "Bonjour tout le monde, comment allez vous aujourd'hui? " + english
+    #expect(OCRService.languageRuns(in: sameScript).map(\.language.languageCode) == ["fr", "en"])
+    let labels = [line(cases[0].0, language: nil),
+                  line("한국어 설정을 변경해 주세요.", x: 0.7, language: nil),
+                  line(english, y: 0.75, language: nil)]
+    let result = OCRService.classifyParagraphs(labels, source: traditional, languages: [traditional, .english, .korean])
+    #expect(Set(result.compactMap(\.language)) == [traditional, .korean, .english])
+    let context = RegionalTranslationPipeline.Context(source: traditional, target: .korean,
+        languages: [traditional, .english, .korean])
+    #expect(result.filter { RegionalTranslationPipeline.accepts($0, in: context) }.map(\.translationText) == [cases[0].0])
+    #expect(OCRService.detectLanguage("請開啟系統選單查看相關資訊。 BUY NOW", source: traditional) == nil)
+    #expect(OCRService.detectLanguage("Telegram", source: traditional) != traditional)
+}
+
+@Test func adjacentControlsAreNotAbsorbedAsNames() throws {
+    let chinese = try #require(BarolensLanguage(rawValue: "zh-CN"))
+    for text in ["Open Settings 中国大陆用户可以查阅最新政策公告。",
+                 "中国大陆用户可以查阅最新政策公告。 Open Settings",
+                 "中国大陆用户可以查阅最新政策公告。 | AI"] {
+        #expect(OCRService.detectLanguage(text, source: chinese) != chinese)
+    }
+}
+
+@Test @MainActor func sameScriptMixedLineKeepsHonorificAndNeverPaintsUnlocatedText() throws {
+    let french = try #require(BarolensLanguage(rawValue: "fr"))
+    let main = "Le rapport de M. Dupont présente le plan Marketing Cloud à 14 h."
+    let foreign = "Save your changes."
+    let text = main + " " + foreign
+    let runs = OCRService.languageRuns(in: text)
+    #expect(runs.map { String(text[$0.range]) } == [main, foreign])
+    #expect(runs.map(\.language) == [french, .english])
+    let boxes = [CGRect(x: 0.05, y: 0.4, width: 0.53, height: 0.03),
+                 CGRect(x: 0.61, y: 0.4, width: 0.28, height: 0.03)]
+    let allowed: [BarolensLanguage] = [french, .english, .korean]
+    let blocks = OCRService.locatedLanguageRuns(runs, in: text, confidence: 0.9, languages: allowed) {
+        String(text[$0]) == main ? boxes[0] : boxes[1]
+    }
+    let context = RegionalTranslationPipeline.Context(source: french, target: .korean, languages: allowed)
+    let selected = blocks.filter { RegionalTranslationPipeline.accepts($0, in: context) }
+    #expect(selected.map(\.translationText) == [main])
+    #expect(selected.map(\.bounds) == [boxes[0]])
+    #expect(OCRService.locatedLanguageRuns(runs, in: text, confidence: 0.9, languages: allowed) {
+        String(text[$0]) == main ? boxes[0] : nil
+    }.isEmpty)
+    #expect(OCRService.locatedLanguageRuns(runs, in: text, confidence: 0.9, languages: allowed) { _ in boxes[0] }.isEmpty)
 }
