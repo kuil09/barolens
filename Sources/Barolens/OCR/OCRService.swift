@@ -78,12 +78,11 @@ actor OCRService {
         }
 
         // Visible label separators can also distinguish two Latin-script languages.
-        let separators = mixedLabelSeparators.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        let separators = labelBoundaries(in: text)
         if !separators.isEmpty {
             var cursor = text.startIndex
             var ranges: [Range<String.Index>] = []
-            for separator in separators {
-                guard let boundary = Range(separator.range, in: text) else { continue }
+            for boundary in separators {
                 ranges.append(cursor..<boundary.lowerBound)
                 cursor = boundary.upperBound
             }
@@ -139,6 +138,15 @@ actor OCRService {
 
     private nonisolated static let mixedLabelSeparators = try! NSRegularExpression(
         pattern: #"\s*[|｜•·]\s*|\s{2,}"#)
+
+    // A bullet at the start of a line is list punctuation, not an adjacent label.
+    private nonisolated static func labelBoundaries(in text: String) -> [Range<String.Index>] {
+        guard let first = text.firstIndex(where: \.isLetter),
+              let last = text.lastIndex(where: \.isLetter), first < last else { return [] }
+        return mixedLabelSeparators.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            .compactMap { Range($0.range, in: text) }
+            .filter { $0.lowerBound > first && $0.upperBound <= last }
+    }
 
     private enum RunScript { case han, hangul, kana, other }
 
@@ -199,7 +207,7 @@ actor OCRService {
     private nonisolated static let inlineNameSpan = try! NSRegularExpression(pattern:
         #"(?<![\p{Latin}\p{M}\d])\p{Lu}[\p{Latin}\p{M}\d]*(?:[-&+/][\p{Latin}\p{M}\d]+)*(?:[ \t]+(?:\p{Lu}[\p{Latin}\p{M}\d]*(?:[-&+/][\p{Latin}\p{M}\d]+)*|\d{1,4})){0,4}(?![\p{Latin}\p{M}\d])"#)
 
-    private nonisolated static let sentenceEnd = try! NSRegularExpression(pattern: #"[。！？!?；;]+|(?<=[\p{L}\d])\.(?=\s+\p{L}|$)"#)
+    private nonisolated static let sentenceEnd = try! NSRegularExpression(pattern: #"[。！？!?；;]+|(?<=[\p{L}\d])\.(?=\s+(?:[・•·]\s*)?\p{L}|$)"#)
 
     private nonisolated static func sentenceRanges(in text: String) -> [Range<String.Index>] {
         var start = text.startIndex
@@ -222,11 +230,29 @@ actor OCRService {
         isHan(c.value) || isKana(c.value) || isHangul(c.value)
     }
 
+    private nonisolated static func followsWithParticle(_ suffix: Substring) -> Bool {
+        // A named phrase at the beginning has no native text to its left.
+        // Require visible grammatical attachment, not just nearby CJK letters.
+        let script = suffix.drop(while: { $0 == " " || $0 == "\t" })
+        guard let particle = script.first else { return false }
+        let rest = script.dropFirst().unicodeScalars
+        if "のがはをにへとでも".contains(particle) {
+            return rest.contains { isKana($0.value) && $0.value != 0x30FC }
+        }
+        if "의은는이가을를에와과로도".contains(particle) {
+            return rest.contains { isHangul($0.value) }
+        }
+        if "的在".contains(particle) {
+            return rest.contains { isHan($0.value) } &&
+                !rest.contains { isKana($0.value) || isHangul($0.value) }
+        }
+        return false
+    }
+
     private nonisolated static func mixedProseEvidence(_ text: String) -> String? {
-        let whole = NSRange(text.startIndex..., in: text)
         guard text.unicodeScalars.contains(where: cjkLetter),
               text.range(of: #"\p{Latin}"#, options: .regularExpression) != nil,
-              mixedLabelSeparators.firstMatch(in: text, range: whole) == nil else { return nil }
+              labelBoundaries(in: text).isEmpty else { return nil }
         var evidence: [String] = []
         var changed = false
         for range in sentenceRanges(in: text) {
@@ -256,7 +282,8 @@ actor OCRService {
                 let nameWords = clause[hit].split(whereSeparator: \.isWhitespace)
                     .filter { $0.first?.isLetter == true }.count
                 if before > 0 && after > 0 { continue }
-                if before == 0 && after >= (isHeading ? 5 : 8) && (isHeading || nameWords == 1) { continue }
+                if before == 0 && after >= (isHeading ? 5 : 8) &&
+                    (isHeading || nameWords == 1 || followsWithParticle(suffix)) { continue }
                 if after == 0 && before >= 8 && nameWords == 1 { continue }
                 return nil
             }
