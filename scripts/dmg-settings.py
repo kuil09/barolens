@@ -1,5 +1,6 @@
 """Finder presentation only; no app signing, notarization, or publication."""
 from pathlib import Path
+from unicodedata import normalize
 
 application = Path(defines["app"]).resolve()  # supplied by dmgbuild
 root = Path(defines["root"]).resolve()
@@ -27,4 +28,6 @@ grid_spacing = 80
 icon_size = 96
 text_size = 14
 label_pos = "bottom"
-icon_locations = {"바로렌즈.app": (192, 214), "Applications": (528, 214)}
+# HFS+ stores Hangul filenames in decomposed form. dmgbuild writes these keys
+# verbatim into .DS_Store, so use the on-volume spelling rather than the UI name.
+icon_locations = {normalize("NFD", application.name): (192, 214), "Applications": (528, 214)}

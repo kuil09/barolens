@@ -34,4 +34,6 @@ Inspect the generated artwork and actual Finder layout before committing that vi
 
 The [protected CI workflow](ci-notarization.md) signs/notarizes the app and DMG separately. After ticket attachment, verify the image checksum/integrity and read-only mount. Compare the contained app to the signed build; check its strict signature, ticket and Gatekeeper result, license bytes, Applications link, icon and metadata. Recompute SHA-256 after signing/stapling, never before the final mutation.
 
+The protected build rejects an image if the app’s exact on-disk filename does not have the expected icon position in the mounted image’s Finder metadata. This checks both install targets and catches Unicode spelling mismatches before publication.
+
 These artifact checks do not prove installation, real capture/translation, or accessibility. Follow [release gates and recovery](releasing.md#release-gates-and-recovery), including checks on the public redownload. Do not disable Gatekeeper or strip quarantine to make an installer pass.

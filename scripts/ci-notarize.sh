@@ -124,6 +124,7 @@ build() {
     diff -qr "$app" "$mounted/바로렌즈.app"
     cmp "$ROOT/LICENSE" "$mounted/LICENSE"
     [ "$(readlink "$mounted/Applications")" = /Applications ] || die 'Invalid Applications link.'
+    python3 "$ROOT/scripts/verify-dmg-layout.py" "$mounted"
     hdiutil detach "$mounted"
     mounted=''
     hdiutil verify "$archive"
